@@ -19,8 +19,12 @@ SQL_ALLOWLIST в web.server.js): не нужен psql и одинаково ра
 Правила «подошло сегодня» для колонки cron в органайзере:
   • настоящий cron (5 полей, цифры) — совпали день месяца + месяц + день
     недели; время (минуты/часы) игнорируется, сводка и так утренняя;
+    английские месяцы и диапазоны через границу года понимаются
+    («0 0 1 NOV-MAR *» = ноябрь…март);
   • «Октябрь, ноябрь.» / «весной» / «осенью» — текущий месяц/сезон;
   • «Ноябрь 5» — конкретный день (5 ноября);
+  • сезон в ПРИМЕЧАНИЯХ («почистить котел» — «зимой») уточняет расписание:
+    задача показывается только в свой сезон, хоть расписание и «круглое»;
   • «С началом отопления.» — проверяем ночную температуру теплоносителя
     («Отопление», gr=16, cels) за 7 дней: отопление считается начавшимся, если
     не меньше N ночей подряд/за окно, когда ночью было > 50 °C >= 3 точек за ночь.
@@ -156,8 +160,13 @@ def fetch_rows(api, sql_name, timeout):
 
 # ---------------------------------------------------------------- разбор cron
 
-def expand_field(spec, lo, hi):
-    """'1-5', '*/2', '1,3,7' -> множество чисел. ValueError — не cron."""
+def expand_field(spec, lo, hi, wrap=False):
+    """'1-5', '*/2', '1,3,7' -> множество чисел. ValueError — не cron.
+
+    wrap=True — диапазон через границу (только для месяцев): NOV-MAR =
+    ноябрь…декабрь плюс январь…март, как в cal.js у u-barn. Так набирают
+    в органайзере («0 0 1 NOV-MAR *» — «зимой раз в месяц»).
+    """
     out = set()
     for part in str(spec).split(","):
         if not part:
@@ -176,9 +185,32 @@ def expand_field(spec, lo, hi):
         else:
             a = b = int(part)
         if a > b:
+            if wrap:
+                out.update(range(a, hi + 1, step))
+                out.update(range(lo, b + 1, step))
+                continue
             raise ValueError("диапазон наоборот")
         out.update(range(a, b + 1, step))
     return out
+
+
+# Английские месяцы в 4-м поле cron: NOV-MAR -> 11-3 (как в cal.js u-barn).
+# Неизвестное слово остаётся как есть — поле не разберётся и уйдёт в текстовый
+# разбор, а при полной неудаче — в блок «не понял расписание».
+MONTH_EN = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+    "january": 1, "february": 2, "march": 3, "april": 4, "june": 6,
+    "july": 7, "august": 8, "september": 9, "october": 10,
+    "november": 11, "december": 12,
+}
+
+
+def normalize_month_field(spec):
+    """'NOV-MAR' -> '11-3' (только буквы меняются на числа)."""
+    return re.sub(r"[A-Za-z]+",
+                  lambda m: str(MONTH_EN.get(m.group(0).lower(), m.group(0))),
+                  str(spec))
 
 
 def cron_due(expr, d):
@@ -187,13 +219,14 @@ def cron_due(expr, d):
     if len(parts) < 5:
         return None
     f = parts[:5]
+    f[3] = normalize_month_field(f[3])       # NOV-MAR -> 11-3
     if not all(re.fullmatch(r"[\d*/,\-?]+", p) for p in f):
         return None
     try:
         minutes = expand_field(f[0], 0, 59)
         hours = expand_field(f[1], 0, 23)
         dom = expand_field(f[2], 1, 31)
-        mon = expand_field(f[3], 1, 12)
+        mon = expand_field(f[3], 1, 12, wrap=True)
         dow = expand_field(f[4], 0, 7)
     except ValueError:
         return None
@@ -240,6 +273,40 @@ def text_due(text, d):
     if seasons:
         return d.month in seasons
     return None
+
+
+# ── Сезон в ПРИМЕЧАНИЯХ задачи ────────────────────────────────────────────
+# В органайзере у части задач расписание «круглогодичное» («0 10 1 * *»),
+# а сезон написан в примечаниях: «почистить котел» — «зимой». Без этого
+# фильтра такая задача показывалась бы в сводке летом. Слова берём по
+# списку ЦЕЛИКОМ, а не подстрокой: «замерзало» не должно читаться как
+# «зима», «отлетает» — как «лето». Прилагательные («зимний лавр»,
+# «осенний сад») намеренно НЕ в списке: часто это название предмета,
+# а не указание, когда делать.
+SEASON_MONTHS = {stem: months for stem, months in SEASONS}
+SEASON_WORDS = {
+    "зим": ("зимой", "зима", "зиму", "зиме"),
+    "весн": ("весной", "весна", "весну", "весне"),
+    "лет": ("летом", "лето", "лету", "лете"),
+    "осен": ("осенью", "осень", "осени"),
+}
+
+
+def notes_season(notes):
+    """Множество месяцев сезона, названного в примечаниях; None — сезона нет."""
+    words = set(re.sub(r"[^а-яё]+", " ",
+                       str(notes or "").lower().replace("ё", "е")).split())
+    months = set()
+    for stem, names in SEASON_WORDS.items():
+        if words & set(names):
+            months |= SEASON_MONTHS[stem]
+    return months or None
+
+
+def notes_season_ok(row, d):
+    """False — в примечаниях назван сезон и сегодня не он (задачу не показываем)."""
+    months = notes_season((row or {}).get("notes"))
+    return not months or d.month in months
 
 
 HEATING_RE = re.compile(r"отоплен")
@@ -391,15 +458,16 @@ def build_message(nas_rows, org_rows, d, cfg, heating=None):
     for r in org_rows:
         if r.get("complete_this_period"):
             continue
+        # сезон в примечаниях («зимой») уточняет расписание: летом не показываем
         if is_heating_schedule(r.get("cron")):
             state = (heating or {}).get("state")
-            if state is True:
+            if state is True and notes_season_ok(r, d):
                 due.append((r, heating))
             elif state is None:
                 pending.append((r, heating))
             continue
         state = schedule_due(r.get("cron"), d)
-        if state is True:
+        if state is True and notes_season_ok(r, d):
             due.append((r, None))
         elif state is None:
             unknown.append(r)
@@ -528,7 +596,8 @@ def main():
     free_n = len([r for r in nas_rows if not r.get("done")])
     due_n = len([r for r in org_rows
                  if not r.get("complete_this_period")
-                 and schedule_due(r.get("cron"), day, heating) is True])
+                 and schedule_due(r.get("cron"), day, heating) is True
+                 and notes_season_ok(r, day)])
     log("%s: насущное %d из %d, календарь %d задач(и)."
         % ("Отложено до связи" if r.get("queued") else "Отправлено",
            min(as_int(cfg.get("top_n"), 5), free_n), free_n, due_n))
