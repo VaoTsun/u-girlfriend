@@ -25,6 +25,9 @@ SQL_ALLOWLIST в web.server.js): не нужен psql и одинаково ра
   • «Ноябрь 5» — конкретный день (5 ноября);
   • сезон в ПРИМЕЧАНИЯХ («почистить котел» — «зимой») уточняет расписание:
     задача показывается только в свой сезон, хоть расписание и «круглое»;
+  • если в «Насущном» есть СДЕЛАННАЯ задача с тем же названием в этом сезоне
+    (зима начинается 1 декабря и переходит через Новый год), сезонное дело
+    из календаря повторно не показываем: сделал — значит, на этот сезон всё;
   • «С началом отопления.» — проверяем ночную температуру теплоносителя
     («Отопление», gr=16, cels) за 7 дней: отопление считается начавшимся, если
     не меньше N ночей подряд/за окно, когда ночью было > 50 °C >= 3 точек за ночь.
@@ -59,6 +62,9 @@ DEFAULTS = {
     "top_n": 5,
     "show_unknown": True,
     "timeout": 30,
+    # не повторять сезонное дело из календаря, если в «Насущном» оно уже
+    # сделано в этом сезоне (сравнение по названию, порядок слов не важен)
+    "hide_done_this_season": True,
     # секреты (токен бота, пароль БД) — в u-barn/.env, здесь их нет
     "env_file": "",
     # отопительный сезон: ночная температура теплоносителя («Отопление», gr=16)
@@ -309,6 +315,66 @@ def notes_season_ok(row, d):
     return not months or d.month in months
 
 
+# ---------------------------------------------------------------- «уже сделано»
+# Сезонное дело из календаря не должно приходить повторно, если в «Насущном»
+# за этот же сезон уже есть СДЕЛАННАЯ задача с тем же названием: закрыл
+# продухи с началом отопления — и сводка больше не просит их закрыть.
+# Сезон считаем календарным окном (зима начинается 1 декабря, т.е. переходит
+# через Новый год), поэтому декабрьская задача закрывает и январскую сводку.
+
+def season_start(d):
+    """Первый день текущего сезона (зима: 1 декабря — в том числе прошлого года)."""
+    m = d.month
+    if m == 12:
+        return date(d.year, 12, 1)
+    if m in (1, 2):
+        return date(d.year - 1, 12, 1)
+    if m in (3, 4, 5):
+        return date(d.year, 3, 1)
+    if m in (6, 7, 8):
+        return date(d.year, 6, 1)
+    return date(d.year, 9, 1)
+
+
+def norm_title(s):
+    s = str(s or "").lower().replace("ё", "е")
+    s = re.sub(r"[^0-9a-zа-я]+", " ", s)
+    return " ".join(s.split())
+
+
+def title_key(s):
+    """Ключ «те же слова»: порядок слов не важен («закрыть продухи» = «продухи закрыть»)."""
+    return " ".join(sorted(norm_title(s).split()))
+
+
+def as_date(v):
+    """Дата из значения строки списка (ISO-время, «2026-12-13», Date); None — не дата."""
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", str(v or ""))
+    if not m:
+        return None
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def done_this_season(nas_rows, title, d):
+    """Сделанная задача «Насущного» с тем же названием в текущем сезоне? Вернёт строку."""
+    key = title_key(title)
+    if not key:
+        return None
+    start = season_start(d)
+    for r in nas_rows or []:
+        if not r.get("done"):
+            continue
+        if title_key(r.get("title")) != key:
+            continue
+        when = as_date(r.get("done_at")) or as_date(r.get("done"))
+        if when and start <= when <= d:
+            return r
+    return None
+
+
 HEATING_RE = re.compile(r"отоплен")
 
 
@@ -455,9 +521,18 @@ def build_message(nas_rows, org_rows, d, cfg, heating=None):
         heating = night_heating(cfg)
 
     due, pending, unknown = [], [], []
+    hide_done = cfg.get("hide_done_this_season", True)
     for r in org_rows:
         if r.get("complete_this_period"):
             continue
+        # уже сделано в этом сезоне (в «Насущном» есть закрытая задача с тем же
+        # названием): повторно не просим — сезонное дело делается раз в сезон
+        if hide_done:
+            prev = done_this_season(nas_rows, r.get("title"), d)
+            if prev is not None:
+                log("Календарь: «%s» уже сделано в этом сезоне (насущное #%s, %s) — пропуск"
+                    % (r.get("title"), prev.get("i"), as_date(prev.get("done_at") or prev.get("done"))))
+                continue
         # сезон в примечаниях («зимой») уточняет расписание: летом не показываем
         if is_heating_schedule(r.get("cron")):
             state = (heating or {}).get("state")
@@ -594,8 +669,10 @@ def main():
         return 5
 
     free_n = len([r for r in nas_rows if not r.get("done")])
+    hide_done = cfg.get("hide_done_this_season", True)
     due_n = len([r for r in org_rows
                  if not r.get("complete_this_period")
+                 and not (hide_done and done_this_season(nas_rows, r.get("title"), day))
                  and schedule_due(r.get("cron"), day, heating) is True
                  and notes_season_ok(r, day)])
     log("%s: насущное %d из %d, календарь %d задач(и)."
