@@ -26,8 +26,9 @@ SQL_ALLOWLIST в web.server.js): не нужен psql и одинаково ра
   • сезон в ПРИМЕЧАНИЯХ («почистить котел» — «зимой») уточняет расписание:
     задача показывается только в свой сезон, хоть расписание и «круглое»;
   • если в «Насущном» есть СДЕЛАННАЯ задача с тем же названием в этом сезоне
-    (зима/отопление с 1 ноября, переходит через Новый год), сезонное дело
-    из календаря повторно не показываем: сделал — значит, на этот сезон всё;
+    (название — в любой форме: «закрыть/закрыл/закрыта», зима/отопление с
+    1 ноября и через Новый год), сезонное дело из календаря повторно не
+    показываем: сделал — значит, на этот сезон всё;
     правило только для дел «раз в сезон» (месячные/дневные так не закрыть);
   • «С началом отопления.» — проверяем ночную температуру теплоносителя
     («Отопление», gr=16, cels) за 7 дней: отопление считается начавшимся, если
@@ -386,9 +387,118 @@ def norm_title(s):
     return " ".join(s.split())
 
 
+# --- грубый русский стеммер (Porter для русского, усечённый вариант) -------
+# Нужен, чтобы название сравнивалось в ЛЮБОЙ форме: «закрыть продухи» =
+# «закрыл продухи» = «продухи закрыта/закрыты», «сделано» = «сделана».
+_STEM_VOWELS = "аеиоуыэюя"
+_STEM_PERFECTIVE = ("вшись", "ывшись", "ившись", "ывши", "ивши", "ыв", "ив", "вши", "в")
+_STEM_ADJECTIVE = ("ыми", "ими", "его", "ого", "ему", "ому", "ее", "ие", "ые", "ое",
+                   "ей", "ий", "ый", "ой", "ем", "им", "ым", "ом", "их", "ых",
+                   "ую", "юю", "ая", "яя", "ою", "ею")
+_STEM_PARTICIPLE = ("ющую", "ющего", "ющим", "ющих", "ющ", "ем", "нн", "вш", "щ",
+                    "ивш", "ывш", "ующ")
+_STEM_REFLEXIVE = ("ся", "сь")
+_STEM_VERB = ("ейте", "уйте", "ила", "ыла", "ена", "ите", "или", "ыли", "ило",
+              "ыло", "ено", "ует", "уют", "ять", "ыть", "ить", "ешь", "йте",
+              "ила", "ола", "ей", "уй", "ил", "ыл", "им", "ым", "ен", "ят", "ит",
+              "ыт", "ены", "ую", "ла", "на", "ли", "й", "л", "ем", "н", "ло",
+              "но", "ет", "ют", "ны", "ть", "нно", "ю")
+_STEM_NOUN = ("иями", "ями", "ами", "ией", "иям", "ием", "иях", "ев", "ов", "ие",
+              "ье", "еи", "ии", "ей", "ой", "ий", "ям", "ем", "ам", "ом", "ах",
+              "ях", "ию", "ью", "ия", "ья", "а", "е", "и", "й", "о", "у", "ы",
+              "ь", "ю", "я")
+_STEM_SUPERLATIVE = ("ейше", "ейш")
+_STEM_DERIVATIONAL = ("ость", "ост")
+
+
+def _stem_region(w, start=0):
+    """Начало следующего региона после «гласная + негласная» (R1/R2 по Porter)."""
+    n, i = len(w), start
+    while i < n and w[i] not in _STEM_VOWELS:
+        i += 1
+    while i < n and w[i] in _STEM_VOWELS:
+        i += 1
+    return i + 1 if i < n else n
+
+
+def _stem_rv(w):
+    """Начало RV — сразу после первой гласной."""
+    for i, ch in enumerate(w):
+        if ch in _STEM_VOWELS:
+            return i + 1
+    return len(w)
+
+
+def _stem_cut(w, group, region):
+    """Убрать самое длинное окончание из группы, если оно лежит в регионе."""
+    best = ""
+    for end in group:
+        if len(end) > len(best) and w.endswith(end) and len(w) - len(end) >= region:
+            best = end
+    return w[:-len(best)] if best else w
+
+
+def stem_word(word):
+    """Основа слова: «продухи/продухов/продухам» -> «продух», «сделано/сделана» -> «сделан»."""
+    w = str(word or "")
+    if len(w) < 3 or not any(ch in _STEM_VOWELS for ch in w):
+        return w
+    rv = _stem_rv(w)
+
+    # «-ов/-ев» — родительный падеж мн. числа, а не деепричастие на «-в»:
+    # иначе «продухов» превращалось в «продухо» и не совпадало с «продухи».
+    perfective = _STEM_PERFECTIVE
+    if w.endswith(("ов", "ев")) and not w.endswith(("ыв", "ив")):
+        perfective = tuple(end for end in _STEM_PERFECTIVE if end != "в")
+    cut = _stem_cut(w, perfective, rv)
+    if cut != w:
+        w = cut
+    else:
+        w = _stem_cut(w, _STEM_REFLEXIVE, rv)
+        for group in (_STEM_ADJECTIVE, _STEM_PARTICIPLE, _STEM_VERB, _STEM_NOUN):
+            cut = _stem_cut(w, group, rv)
+            if cut != w:
+                w = cut
+                break
+        if w.endswith("и"):
+            w = w[:-1]
+
+    r2 = _stem_region(w, _stem_region(w))
+    w = _stem_cut(w, _STEM_DERIVATIONAL, r2)
+    if w.endswith("нн"):
+        w = w[:-1]
+    w = _stem_cut(w, _STEM_SUPERLATIVE, r2)
+    if w.endswith("ь"):
+        w = w[:-1]
+    return w
+
+
 def title_key(s):
-    """Ключ «те же слова»: порядок слов не важен («закрыть продухи» = «продухи закрыть»)."""
-    return " ".join(sorted(norm_title(s).split()))
+    """Ключ «те же слова в любой форме»: порядок слов не важен."""
+    return " ".join(sorted(stem_word(x) for x in norm_title(s).split()))
+
+
+def _tokens_same(a, b):
+    """Списки слов совпадают с точностью до формы (основы или начало основы)."""
+    sa = [stem_word(x) for x in norm_title(a).split()]
+    sb = [stem_word(x) for x in norm_title(b).split()]
+    if not sa or not sb or len(sa) != len(sb):
+        return False
+    if sorted(sa) == sorted(sb):
+        return True
+    used = [False] * len(sb)
+    for x in sa:
+        for j, y in enumerate(sb):
+            if used[j]:
+                continue
+            # «закры»/«закрыт», «побел»/«побелк» — тот же корень, разные формы
+            if x == y or (len(x) >= 4 and len(y) >= 4
+                          and (x.startswith(y) or y.startswith(x))):
+                used[j] = True
+                break
+        else:
+            return False
+    return True
 
 
 def as_date(v):
@@ -403,15 +513,14 @@ def as_date(v):
 
 
 def done_this_season(nas_rows, title, d):
-    """Сделанная задача «Насущного» с тем же названием в текущем сезоне? Вернёт строку."""
-    key = title_key(title)
-    if not key:
+    """Сделанная задача «Насущного» с тем же названием (в любой форме) в этом сезоне?"""
+    if not norm_title(title):
         return None
     start = season_start(d)
     for r in nas_rows or []:
         if not r.get("done"):
             continue
-        if title_key(r.get("title")) != key:
+        if not _tokens_same(r.get("title"), title):
             continue
         when = as_date(r.get("done_at")) or as_date(r.get("done"))
         if when and start <= when <= d:
