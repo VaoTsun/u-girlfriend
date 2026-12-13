@@ -28,6 +28,7 @@ SQL_ALLOWLIST в web.server.js): не нужен psql и одинаково ра
   • если в «Насущном» есть СДЕЛАННАЯ задача с тем же названием в этом сезоне
     (зима/отопление с 1 ноября, переходит через Новый год), сезонное дело
     из календаря повторно не показываем: сделал — значит, на этот сезон всё;
+    правило только для дел «раз в сезон» (месячные/дневные так не закрыть);
   • «С началом отопления.» — проверяем ночную температуру теплоносителя
     («Отопление», gr=16, cels) за 7 дней: отопление считается начавшимся, если
     не меньше N ночей подряд/за окно, когда ночью было > 50 °C >= 3 точек за ночь.
@@ -337,6 +338,48 @@ def season_start(d):
     return date(d.year, 9, 1)
 
 
+def season_end(d):
+    """Последний день текущего сезона (день перед началом следующего)."""
+    s = season_start(d)
+    if s.month == 11:
+        nxt = date(s.year + 1, 3, 1)
+    elif s.month == 3:
+        nxt = date(s.year, 6, 1)
+    elif s.month == 6:
+        nxt = date(s.year, 9, 1)
+    else:
+        nxt = date(s.year + 1, 11, 1)
+    return nxt - timedelta(days=1)
+
+
+def oneoff_schedule(expr, d):
+    """Дело случается в сезоне примерно один раз (а не каждый день/месяц)?
+
+    Пропуск «уже сделано в этом сезоне» нужен только для таких дел: раз в
+    месяц полить лавр или объехать территорию нельзя «закрыть» на всю зиму,
+    а «закрыть продухи» с началом отопления — можно.
+    """
+    e = str(expr or "").strip()
+    if is_heating_schedule(e):
+        return True
+    if "солнеч" in e.lower():            # «солнечный день зимой» — бывает многократно
+        return False
+    if len(e.split()) < 5:
+        # «весной», «Ноябрь», «Ноябрь 5» — напоминание на сезон/месяц/дату,
+        # а не регулярный повтор
+        return True
+    # 5-польный cron: считаем, сколько раз он срабатывает за сезон
+    cur, end = season_start(d), season_end(d)
+    hits = 0
+    while cur <= end:
+        if schedule_due(e, cur, {"state": True}) is True:
+            hits += 1
+            if hits > 1:
+                return False
+        cur += timedelta(days=1)
+    return True
+
+
 def norm_title(s):
     s = str(s or "").lower().replace("ё", "е")
     s = re.sub(r"[^0-9a-zа-я]+", " ", s)
@@ -527,8 +570,9 @@ def build_message(nas_rows, org_rows, d, cfg, heating=None):
         if r.get("complete_this_period"):
             continue
         # уже сделано в этом сезоне (в «Насущном» есть закрытая задача с тем же
-        # названием): повторно не просим — сезонное дело делается раз в сезон
-        if hide_done:
+        # названием): повторно не просим — но только если дело сезонное, т.е.
+        # в сезоне случается один раз (иначе месячное/дневное так не «закрыть»)
+        if hide_done and oneoff_schedule(r.get("cron"), d):
             prev = done_this_season(nas_rows, r.get("title"), d)
             if prev is not None:
                 log("Календарь: «%s» уже сделано в этом сезоне (насущное #%s, %s) — пропуск"
@@ -673,7 +717,8 @@ def main():
     hide_done = cfg.get("hide_done_this_season", True)
     due_n = len([r for r in org_rows
                  if not r.get("complete_this_period")
-                 and not (hide_done and done_this_season(nas_rows, r.get("title"), day))
+                 and not (hide_done and oneoff_schedule(r.get("cron"), day)
+                          and done_this_season(nas_rows, r.get("title"), day))
                  and schedule_due(r.get("cron"), day, heating) is True
                  and notes_season_ok(r, day)])
     log("%s: насущное %d из %d, календарь %d задач(и)."
